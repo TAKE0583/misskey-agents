@@ -65,12 +65,34 @@ def bet_return(bet: dict, fixture: dict, results: dict) -> int | None:
     return bet["amount"] // 100 * int(table[key])
 
 
+def _collect_bets(
+    username: str, text: str, final_bets_map: dict
+) -> tuple[list[dict], str | None]:
+    """One AI's saved bets: the reconciled slips (state["final_bets"])
+    are authoritative — they are the slips consistent with each AI's
+    final marks. States saved before reconciliation existed fall back
+    to parsing the prediction text, as before."""
+    if username in final_bets_map:
+        return [
+            {
+                "type": b["type"],
+                "numbers": list(b["numbers"]),
+                "amount": int(b["amount"]),
+            }
+            for b in final_bets_map[username]
+        ], None
+    return parse_bet_lines(extract_bets(text, limit=100000))
+
+
 def settle_race_points(fixture: dict, results: dict, state: dict,
                        ledger: "points_mod.PointsLedger") -> dict:
     """Settle every saved bet of this race against the real payouts.
     Returns {username: settlement record}. Raises RuntimeError when a
     winning bet cannot be priced from the results fixture. AIs listed
-    in state["excluded"] are never settled, at any exclusion stage."""
+    in state["excluded"] are never settled, at any exclusion stage.
+    A cancelled race (results["cancelled"], DEV-001) never reaches
+    bet_return: every collected bet settles as a full refund
+    (returned == staked, 収支±0)."""
     race_id = fixture_race_id(fixture) or state.get("race_id") or ""
     race_name = state.get("race") or ""
     records: dict[str, dict] = {}
@@ -83,27 +105,44 @@ def settle_race_points(fixture: dict, results: dict, state: dict,
     # Prediction-stage exclusions have no text and are skipped either
     # way; this guard is what covers the later stages.
     excluded = {e.get("username") for e in (state.get("excluded") or [])}
-    # The reconciled bets (state["final_bets"]) are authoritative: they
-    # are the slips consistent with each AI's final marks. States saved
-    # before reconciliation existed fall back to parsing the prediction
-    # text, as before.
     final_bets_map = state.get("final_bets") or {}
+    if results.get("cancelled"):
+        # 中止レース: 全買い目を全額返還として精算する。対象者の
+        # 集め方は通常経路と同じ（final_bets 優先・無ければ予測
+        # テキストのパース）。結論口座は final_bet がある場合のみ
+        # （見送り時は従来どおり 0/0）。冪等性は ledger.settle の
+        # 既存仕組みに乗る。
+        for username, text in texts.items():
+            if username in excluded:
+                continue  # excluded at some stage: no bets, no settlement
+            bets, perr = _collect_bets(username, text, final_bets_map)
+            if perr:
+                raise RuntimeError(f"saved bets for {username} do not parse: {perr}")
+            staked = sum(b["amount"] for b in bets)
+            records[username] = ledger.settle(
+                race_id, race_name, username, staked, staked,
+            )
+        final_bet_text = state.get("final_bet")
+        if final_bet_text:
+            bets, perr = parse_bet_lines(final_bet_text)
+            if perr:
+                raise RuntimeError(f"saved final bet does not parse: {perr}")
+            staked = sum(b["amount"] for b in bets)
+            records[MC_USERNAME] = ledger.settle(
+                race_id, race_name, MC_USERNAME, staked, staked,
+            )
+        elif (state.get("conclusion_gate") or {}).get("decision") == "pass":
+            # 見送り (Item 2 gate): zero-stake settlement, as below.
+            records[MC_USERNAME] = ledger.settle(
+                race_id, race_name, MC_USERNAME, 0, 0
+            )
+        return records
     for username, text in texts.items():
         if username in excluded:
             continue  # excluded at some stage: no bets, no settlement
-        if username in final_bets_map:
-            bets = [
-                {
-                    "type": b["type"],
-                    "numbers": list(b["numbers"]),
-                    "amount": int(b["amount"]),
-                }
-                for b in final_bets_map[username]
-            ]
-        else:
-            bets, perr = parse_bet_lines(extract_bets(text, limit=100000))
-            if perr:
-                raise RuntimeError(f"saved bets for {username} do not parse: {perr}")
+        bets, perr = _collect_bets(username, text, final_bets_map)
+        if perr:
+            raise RuntimeError(f"saved bets for {username} do not parse: {perr}")
         total_return = 0
         for b in bets:
             ret = bet_return(b, fixture, results)

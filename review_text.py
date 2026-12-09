@@ -62,7 +62,57 @@ def reflection_user_prompt(
     return "\n".join(lines)
 
 
+def _cancelled_review_text(fixture: dict, results: dict,
+                           state: dict | None) -> str:
+    """A cancelled race has no result to review: state the cancellation
+    and the full refund, then the same settlement block as a normal
+    review. No finish table, no winning time, no EV section."""
+    state = state or {}
+    lines = [f"【回顧】{results['race']}"]
+    reason = results.get("cancel_reason") or ""
+    if reason:
+        lines.append(f"レースは中止となりました（{reason}）")
+    else:
+        lines.append("レースは中止となりました。")
+    lines.append("全ての買い目は返還されました。")
+    if state.get("excluded"):
+        lines.append(
+            "不参加のAI（生成段階で除外され、精算・反省の対象外）: "
+            + "、".join(
+                f"@{e['username']}（{e.get('stage', '?')}段階）"
+                for e in state["excluded"]
+            )
+        )
+    points_rec = (state.get("review") or {}).get("points")
+    if points_rec:
+        lines.append("")
+        lines.append("精算（累積収支）：")
+        for username, rec in points_rec.items():
+            profit = rec["returned"] - rec["staked"]
+            lines.append(
+                f"  {display_name(username)}: 賭け {rec['staked']:,}点 → "
+                f"払戻 {rec['returned']:,}点（{profit:+,}点）"
+                f"累積収支 {points_mod.format_score(rec['balance'])}点"
+            )
+        standings = (state.get("review") or {}).get("standings") or {}
+        if standings:
+            order = sorted(standings.items(), key=lambda kv: -kv[1])
+            lines.append(
+                "現在の順位（累積収支）: "
+                + " / ".join(
+                    f"{i + 1}位 {display_name(u)} "
+                    f"{points_mod.format_score(b)}点"
+                    for i, (u, b) in enumerate(order)
+                )
+            )
+    lines.append("")
+    lines.append(hashtag_line(fixture))
+    return "\n".join(lines)
+
+
 def build_review_text(fixture: dict, results: dict, state: dict | None) -> str:
+    if results.get("cancelled"):
+        return _cancelled_review_text(fixture, results, state)
     top = results["finish"][:5]
     lines = [
         f"【回顧】{results['race']}",

@@ -896,6 +896,47 @@ def parse_payouts(soup: BeautifulSoup) -> dict:
     return payouts
 
 
+# Reason sentence on a cancelled-race result page, e.g.
+# 「落雷の影響により取り止めとなりました。」 The page text is
+# space-joined element text, so the reason is one whitespace-delimited
+# token run — a [^。]* match would swallow everything back to the
+# previous full stop (verified on the real 2026-12-06 Kochi/Saga
+# pages, where it ate the whole page header).
+_CANCEL_REASON_RE = re.compile(
+    r"[^\s。]*(?:取り止め|中止)となりました。"
+)
+
+
+def detect_cancellation(soup: BeautifulSoup) -> str | None:
+    """Race-level cancellation signal on a netkeiba result page
+    (DEV-001). Returns None when the page shows no cancellation;
+    otherwise the reason sentence from the body text ("" when it
+    cannot be extracted). Whether the finish table is empty is the
+    caller's check — this only looks at soup-side signals: a payout
+    row whose 組番 cell is 返還, or body text containing
+    取り止め / 中止となりました."""
+    cancelled = False
+    for table in soup.find_all("table", class_="Payout_Detail_Table"):
+        for tr in table.find_all("tr"):
+            cells = [
+                c.get_text(" ", strip=True) for c in tr.find_all(["th", "td"])
+            ]
+            if len(cells) < 3 or cells[0] not in PAYOUT_TYPES:
+                continue
+            if "返還" in cells[1].split():
+                cancelled = True
+                break
+        if cancelled:
+            break
+    text = soup.get_text(" ", strip=True)
+    if not cancelled and ("取り止め" in text or "中止となりました" in text):
+        cancelled = True
+    if not cancelled:
+        return None
+    m = _CANCEL_REASON_RE.search(text)
+    return m.group(0).strip() if m else ""
+
+
 def _passing_str(row) -> str | None:
     """'5-5-4' from the vendor frame's per-corner position columns."""
     parts = []
@@ -966,6 +1007,27 @@ def build_results(race_id: str, fixture: dict, nar: bool = False) -> dict:
                 ),
             })
     payouts = parse_payouts(scraper.soup)
+    if not finish:
+        # 中止レース (DEV-001): refund rows kill parse_payouts and the
+        # fallback below would die on the empty finish table, so a
+        # detected cancellation returns a stub results fixture that the
+        # review/settlement flows treat as an all-bets-refunded race.
+        cancel_reason = detect_cancellation(scraper.soup)
+        if cancel_reason is not None:
+            r = fixture["race"]
+            return {
+                "race_id": race_id,
+                "race": f"第{r['edition']}回 {r['name']}（{r['grade']}）",
+                "date": r["date"],
+                "venue": r["venue"],
+                "winning_time": None,
+                "race_summary": "",
+                "finish": [],
+                "payouts_jpy": {},
+                "cancelled": True,
+                "cancel_reason": cancel_reason,
+                "sources": [f"netkeiba race_id={race_id} (keiba-scraping)"],
+            }
     if "win" not in payouts or "trio" not in payouts:
         # Fallback: the vendor getters for the two types the review flow
         # historically relied on.

@@ -1175,20 +1175,28 @@ def run_review(
     # built so the note can carry the standings line. Points-era
     # states only; idempotent per race; legacy states record a skip
     # reason. Measurement must never break a review, hence the guard.
+    # A cancelled race has no finish to score pre- vs post-debate
+    # against, so the A/B ledger records a skip instead.
     if (state.get("points") or {}).get("enabled") and "ab" not in review:
-        try:
-            review["ab"] = record_ab_for_race(
-                fixture, results, state, live=emitter.live
-            )
-        except Exception as e:  # noqa: BLE001 - measurement only
-            review["ab"] = {"skipped": f"A/B記録に失敗しました: {e}"}
+        if results.get("cancelled"):
+            review["ab"] = {"skipped": "レース中止のためA/B記録なし"}
+        else:
+            try:
+                review["ab"] = record_ab_for_race(
+                    fixture, results, state, live=emitter.live
+                )
+            except Exception as e:  # noqa: BLE001 - measurement only
+                review["ab"] = {"skipped": f"A/B記録に失敗しました: {e}"}
         store.save()
 
     ledger: dict = review.setdefault("reflections", {})
 
     marks_map = state.get("final_marks") or state.get("marks") or {}
     participants = []
-    if built:
+    # A cancelled race produces no reflections: there is no result to
+    # reflect on (every bet was refunded), so the review note itself
+    # is the whole review and it completes normally.
+    if built and not results.get("cancelled"):
         for persona, prov in built:
             username = persona["username"]
             if username in marks_map:
