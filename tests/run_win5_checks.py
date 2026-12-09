@@ -64,16 +64,66 @@ check(
     "racelist: unlisted date -> None",
     win5.parse_racelist(RACELIST_HTML, datetime(2026, 11, 4).date()) is None,
 )
-# 2026-11-30 IS listed by JRA (Monday make-up day) but the user's
-# scope is weekends only: win5_day must refuse it before parsing.
+# 2026-11-30 IS listed by JRA (Monday make-up day). Since the
+# 2026-11-23 rule change the weekday is never a gate: a listed
+# Monday is a WIN5 day like any other.
+_mon = win5.win5_day(datetime(2026, 11, 30).date(), RACELIST_HTML)
 check(
-    "win5_day: Monday refused despite listing",
-    win5.win5_day(datetime(2026, 11, 30).date(), RACELIST_HTML) is None,
+    "win5_day: listed Monday accepted (2026-11-23 rule change)",
+    _mon is not None
+    and [(l["venue"], l["race_number"]) for l in _mon["legs"]]
+    == [("東京", 7), ("東京", 8), ("東京", 9), ("東京", 10), ("東京", 11)],
+    str(_mon),
 )
 check(
     "win5_day: Sunday accepted",
     win5.win5_day(d, RACELIST_HTML) is not None,
 )
+
+# --- racelist: year boundary + shadowing rows (2026-12-05 follow-up) --
+# A page titled "...2027年1月24日まで" lists both December 2026 rows
+# (previous year) and January 2027 rows; a December row must resolve
+# to 2026, a January row to 2027.
+def _win5_row(date_label: str, weekday: str, deadline: str,
+              venues: list[str]) -> str:
+    cells = "".join(
+        f'<td><span class="detail"><span class="inner">'
+        f'<span class="race">{v}</span></span></span></td>'
+        for v in venues
+    )
+    return (
+        f"<tr><td>{date_label}<span class=\"youbi\">（{weekday}曜）</span></td>"
+        f'<td><span class="close"><span class="buy">'
+        f"<strong>{deadline}</strong></span></span></td>{cells}</tr>"
+    )
+
+
+_LEGS = ["中山9R", "京都10R", "中山10R", "京都11R", "中山11R"]
+YEAR_BOUNDARY_HTML = (
+    "<title>2027年1月24日（日曜）までのWIN5対象レース</title><table>"
+    + _win5_row("12月27日", "日", "14時10分",
+                ["中山9R", "阪神10R", "中山10R", "阪神11R", "中山11R"])
+    # internet-voting release-schedule row for the same date, placed
+    # BEFORE the real WIN5 row: it must be skipped, not malformed
+    + '<tr><th class="left" scope="row">1月5日（火曜）のレース</th>'
+      '<td colspan="2">1月4日（月曜）19時30分から</td></tr>'
+    + _win5_row("1月5日", "火", "14時30分", _LEGS)
+    + _win5_row("1月10日", "日", "14時25分", _LEGS)
+    + "</table>"
+)
+_dec = win5.parse_racelist(YEAR_BOUNDARY_HTML, datetime(2026, 12, 27).date())
+check("racelist: year-boundary Dec row resolves to 2026",
+      _dec is not None and _dec["deadline_dt"].year == 2026
+      and _dec["deadline"] == "14:10", str(_dec))
+_jan = win5.parse_racelist(YEAR_BOUNDARY_HTML, datetime(2027, 1, 10).date())
+check("racelist: year-boundary Jan row resolves to 2027",
+      _jan is not None and _jan["deadline_dt"].year == 2027, str(_jan))
+_jan5 = win5.parse_racelist(YEAR_BOUNDARY_HTML, datetime(2027, 1, 5).date())
+check("racelist: non-WIN5 schedule row does not shadow 2027-01-05",
+      _jan5 is not None and _jan5["deadline"] == "14:30"
+      and [(l["venue"], l["race_number"]) for l in _jan5["legs"]]
+      == [("中山", 9), ("京都", 10), ("中山", 10), ("京都", 11), ("中山", 11)],
+      str(_jan5))
 
 # --- netkeiba result parser ------------------------------------------
 RESULT_HTML = """

@@ -6,13 +6,14 @@ conclusion account (@shikai): JRA designates 5 races on weekend days,
 and a ticket picks one or more horses per leg; every leg's winner must
 be among the picks for the ticket to pay.
 
-Design (user-approved 2026-11-08, conclusion account only, weekends
-only):
+Design (user-approved 2026-11-08, conclusion account only;
+2026-11-23 rule change: the weekday is never a gate — WIN5 is also
+sold on holiday Mondays and other irregular JRA days):
 
 - Target races come from JRA's official WIN5 list
   (https://www.jra.go.jp/kouza/win5/info/racelist.html): date, sales
-  deadline and the 5 legs as venue + race number. A date that is not a
-  Saturday/Sunday, or that JRA does not list, has no WIN5.
+  deadline and the 5 legs as venue + race number. A date that JRA
+  does not list has no WIN5.
 - Legs are resolved by race_id, never by filename stem: the fixture
   files under fixtures/ are indexed by their own race meta
   (date, venue, race number) -> race_id, and live run states under
@@ -128,17 +129,29 @@ def parse_racelist(html: str, target: datetime.date) -> dict | None:
     weekday agrees — the weekday check keeps a stale/next-year page
     from silently matching."""
     tm = re.search(
-        r"(\d{4})年\d{1,2}月\d{1,2}日(?:（.曜）)?までのWIN5対象レース", html
+        r"(\d{4})年(\d{1,2})月(\d{1,2})日(?:（.曜）)?までのWIN5対象レース", html
     )
     if not tm:
         raise ValueError("racelist page: coverage-year title not found")
     year = int(tm.group(1))
+    cov_month, cov_day = int(tm.group(2)), int(tm.group(3))
     for row in re.findall(r"<tr>(.*?)</tr>", html, re.S):
         dm = re.search(r"(\d{1,2})月(\d{1,2})日", row)
         if not dm:
             continue
         month, day = int(dm.group(1)), int(dm.group(2))
-        if (month, day) != (target.month, target.day) or year != target.year:
+        # The annual list can span a year boundary (e.g. a page titled
+        # "2027年1月24日まで" also lists December 2026 rows): a row dated
+        # after the coverage end month/day belongs to the previous year.
+        row_year = year if (month, day) <= (cov_month, cov_day) else year - 1
+        if (month, day) != (target.month, target.day) or row_year != target.year:
+            continue
+        if '<span class="race">' not in row:
+            # Other tables on the same page (e.g. the internet-voting
+            # release schedule for 1月4日/5日) also carry date strings
+            # for the same day; only a WIN5 row carries race spans.
+            # Skip those instead of failing as malformed (2026-12-05:
+            # the 2027-01-05 schedule row shadowed the real WIN5 row).
             continue
         ym = re.search(r"（(.)曜）", row)
         if ym and ym.group(1) != WEEKDAY_JA[target.weekday()]:
@@ -166,7 +179,7 @@ def parse_racelist(html: str, target: datetime.date) -> dict | None:
             "weekday": WEEKDAY_JA[target.weekday()],
             "deadline": f"{hh:02d}:{mm:02d}",
             "deadline_dt": datetime(
-                year, month, day, hh, mm, tzinfo=JST
+                row_year, month, day, hh, mm, tzinfo=JST
             ),
             "legs": legs,
         }
@@ -180,10 +193,11 @@ def fetch_racelist() -> str:
 
 
 def win5_day(target: datetime.date, html: str | None = None) -> dict | None:
-    """The day's WIN5 info, or None: weekends only (user's scope), and
-    only when JRA lists the date."""
-    if target.weekday() not in (5, 6):
-        return None
+    """The day's WIN5 info, or None when JRA does not list the date.
+
+    Weekday is never a gate (2026-11-23 rule change): WIN5 is also sold
+    on holiday Mondays and other irregular JRA days, so the official
+    racelist alone decides."""
     if html is None:
         html = fetch_racelist()
     return parse_racelist(html, target)
