@@ -1,7 +1,7 @@
 # レビュー DEV-xxx: <タイトル>
 
 - ブリーフ: dev/briefs/DEV-xxx.md
-- GLM run: （回数 / モデル opencode-go/glm-5.3 / コスト実績）
+- 実装 run: （回数 / 担当・モデル: agy gemini-4-neon-high（本線）または opencode-go/glm-5.3（フォールバック）/ コスト実績）
 - 差分要約:
   -
 - 範囲チェック: ブリーフ外の変更 [なし / あり（内容: ）]
