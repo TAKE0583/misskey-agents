@@ -1000,6 +1000,18 @@ def _generate_prediction_texts(fixture: dict, built, mc_provider=None,
         u: {k: list(v) for k, v in marks.items()}
         for u, marks in marks_by_user.items()
     }
+    local_u = LOCAL_PERSONA["username"]
+    local_excl = next((e for e in excluded if e["username"] == local_u), None)
+    local_status = (
+        {
+            "status": "excluded",
+            "stage": local_excl["stage"],
+            "reason": local_excl["reason"],
+            "at": local_excl["at"],
+        }
+        if local_excl is not None
+        else {"status": "completed"}
+    ) if any(p["username"] == local_u for p, _ in built) else None
     return {
         "race": f"第{r['edition']}回 {r['name']}",
         "texts": {
@@ -1026,6 +1038,7 @@ def _generate_prediction_texts(fixture: dict, built, mc_provider=None,
         "final_bets": final_bets,
         "bet_revisions": bet_revisions,
         "excluded": excluded,
+        **({"local_status": local_status} if local_status is not None else {}),
         "final_bet": format_bets(final_bet) if final_bet else None,
         # Market anchor (Item 1): the market's own ballot, recorded so
         # reviews can show what the odds said. No bets, no account.
