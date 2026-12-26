@@ -52,6 +52,13 @@
 
 ## Done
 
+### DEV-011: 収支メトリクス exporter（Zabbix グラフ監視用）（2026-12-26）
+- metrics_export.py + tests/run_metrics_checks.py（49件）を新規追加。本体変更ゼロ、
+  標準ライブラリのみ。新規＋既存6スイート ALL PASS、本番 runs の dump が
+  設計スナップショットと一致、serve/認証スモーク確認済み。詳細: dev/reviews/DEV-011.md。
+  残作業（別件）: 常駐化と Zabbix 登録・backfill はマージ後に実施。
+
+
 ### DEV-003: take-pc / @local の途中離脱の検知強化（2026-12-14）
 - 結果 dict のトップレベルに `local_status` を追加（orchestrator.py
   +13行）。`excluded` から導出するのみで新規の状態は持たず、@local が
