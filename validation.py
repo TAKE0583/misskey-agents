@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from common import MARKS, PROB_LINE_RE
+from market import MARKET_SENTINEL_ODDS
 from race_text import parse_marks
 
 
@@ -81,6 +82,79 @@ BET_TYPES: dict[str, tuple[int, bool]] = {
 BET_LINE_RE = re.compile(
     r"^(単勝|複勝|枠連|馬連|ワイド|馬単|3連複|3連単)\s+(\d+(?:-\d+)*)\s+(\d+)\s*(?:円|点)?$"
 )
+BET_LIKE_LINE_RE = re.compile(
+    r"(?:単勝|複勝|枠連|馬連|ワイド|馬単|3連複|3連単)\s+\S+\s+\S*(?:点|円)"
+)
+
+
+PASS_EV_THRESHOLD = 1.0
+
+
+def _lookup_win_pct(probs: dict, mk: str, num: int) -> float | None:
+    if not probs:
+        return None
+    if num in probs:
+        val = probs[num]
+        return float(val) if isinstance(val, (int, float)) else None
+    if str(num) in probs:
+        val = probs[str(num)]
+        return float(val) if isinstance(val, (int, float)) else None
+    if mk in probs:
+        val = probs[mk]
+        if isinstance(val, (tuple, list)) and len(val) >= 2:
+            if isinstance(val[1], (int, float)):
+                return float(val[1])
+        elif isinstance(val, (int, float)):
+            return float(val)
+    return None
+
+
+def pass_eligibility(
+    probs: dict, marks: dict, fixture: dict
+) -> tuple[bool, dict[str, float | None]]:
+    """Personal pass gate (DEV-012): an AI may choose empty bets (見送り)
+    only when all four of its marked horses (◎○▲△) have win EV
+    (own win_pct / 100 * fixture market.odds) strictly below 1.0.
+
+    If any marked horse has missing/null odds or sentinel odds (>= 999),
+    or lacks a valid mark or probability, eligibility cannot be
+    confirmed and returns eligible=False."""
+    odds_by_num: dict[int, float | None] = {}
+    for h in fixture.get("horses") or []:
+        m = h.get("market") or {}
+        raw = m.get("odds")
+        if raw is None:
+            odds_by_num[h["number"]] = None
+        else:
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                odds_by_num[h["number"]] = None
+            else:
+                odds_by_num[h["number"]] = (
+                    val if 0.0 < val < MARKET_SENTINEL_ODDS else None
+                )
+
+    evs: dict[str, float | None] = {}
+    eligible = True
+    for mk in MARKS:
+        entry = (marks or {}).get(mk)
+        if not entry:
+            evs[mk] = None
+            eligible = False
+            continue
+        num = int(entry[0]) if isinstance(entry, (tuple, list)) else int(entry)
+        win_pct = _lookup_win_pct(probs, mk, num)
+        odds = odds_by_num.get(num)
+        if win_pct is None or win_pct <= 0 or odds is None:
+            evs[mk] = None
+            eligible = False
+            continue
+        ev_raw = (win_pct / 100.0) * odds
+        evs[mk] = round(ev_raw, 4)
+        if not (ev_raw < PASS_EV_THRESHOLD - 1e-12):
+            eligible = False
+    return eligible, evs
 
 
 def validate_marks(
@@ -108,12 +182,16 @@ def validate_marks(
 
 def validate_bets(bets: list[dict], fixture: dict,
                   max_total: int | None = None,
-                  expected_total: int | None = None) -> list[str]:
+                  expected_total: int | None = None,
+                  allow_empty: bool = False) -> list[str]:
     """bets: [{type, numbers: [int], amount: int}] — per-type shape, real
     runners, no duplicates inside a combo, and positive 100-point units.
     Total rule: exactly `expected_total` when given (the moderator's
     deterministic final bet), otherwise at most `max_total` (an AI's
     points cap), otherwise the legacy fixed total of exactly 1,000.
+    When `allow_empty` is True (personal pass gate, DEV-012), an empty
+    bet list (`bets == []`) is valid and bypasses total checks; when
+    False (default), empty bets remain an error.
     枠連 is the exception: its numbers are BRACKET numbers, and a
     same-bracket pair (ゾロ目) is valid when that bracket fields at least
     two horses (re-review 2026-11-04, finding 5)."""
@@ -123,7 +201,7 @@ def validate_bets(bets: list[dict], fixture: dict,
     for h in fixture["horses"]:
         brackets[h["bracket"]] = brackets.get(h["bracket"], 0) + 1
     if not bets:
-        return ["買い目がありません"]
+        return [] if allow_empty else ["買い目がありません"]
     total = 0
     for b in bets:
         kind = b.get("type")
@@ -199,15 +277,28 @@ def prediction_errors(text: str, fixture: dict,
     per-race cap; without it, the legacy fixed total of 1,000 yen
     applies."""
     marks = parse_marks(text)
+    probs = parse_probabilities(text)
     errors = validate_marks(marks, fixture)
-    errors += validate_probabilities(parse_probabilities(text), marks)
+    errors += validate_probabilities(probs, marks)
     section = extract_bets(text, limit=100000)
     if not section:
-        errors.append("【買い目】のセクションがありません")
-        return errors
-    bets, perr = parse_bet_lines(section)
+        if not BET_HEADING_RE.search(text or ""):
+            errors.append("【買い目】のセクションがありません")
+            return errors
+        bets, perr = [], []
+    else:
+        bets, perr = parse_bet_lines(section)
     errors += perr
-    errors += validate_bets(bets, fixture, max_total=max_total)
+    allow_empty = False
+    if not bets and not perr:
+        has_bet_like = any(
+            BET_LIKE_LINE_RE.search(line) for line in (text or "").splitlines()
+        )
+        if not has_bet_like:
+            allow_empty, _evs = pass_eligibility(probs, marks, fixture)
+    errors += validate_bets(
+        bets, fixture, max_total=max_total, allow_empty=allow_empty
+    )
     return errors
 
 
@@ -244,11 +335,18 @@ def validate_local_prediction(obj: object, fixture: dict,
         bets.append(
             {"type": b.get("type"), "numbers": numbers, "amount": b.get("amount")}
         )
+    mark_errors = validate_marks(marks, fixture)
+    prob_errors = validate_probabilities(probs, marks)
+    allow_empty = False
+    if not bets and not shape_errors and not mark_errors and not prob_errors:
+        allow_empty, _evs = pass_eligibility(probs, marks, fixture)
     return (
         shape_errors
-        + validate_marks(marks, fixture)
-        + validate_probabilities(probs, marks)
-        + validate_bets(bets, fixture, max_total=max_total)
+        + mark_errors
+        + prob_errors
+        + validate_bets(
+            bets, fixture, max_total=max_total, allow_empty=allow_empty
+        )
     )
 
 
@@ -293,7 +391,7 @@ def extract_bets(text: str, limit: int = 220) -> str:
     error-feedback retry depends on them)."""
     text = text or ""
     first = ""
-    first_clean = ""
+    first_clean: str | None = None
     for m in BET_HEADING_RE.finditer(text):
         section = text[m.end():].strip()
         # Drop trailing meta lines the models sometimes append after the bets.
@@ -303,6 +401,6 @@ def extract_bets(text: str, limit: int = 220) -> str:
         bets, errors = parse_bet_lines(section)
         if bets and not errors:
             return section[:limit]
-        if not errors and not first_clean:
+        if not errors and first_clean is None and m.group(0).startswith("【"):
             first_clean = section
-    return (first_clean or first)[:limit]
+    return (first_clean if first_clean is not None else first)[:limit]

@@ -58,7 +58,7 @@ from market import (  # noqa: E402
 )
 from validation import (  # noqa: E402
     BET_HEADING_RE, BET_LINE_RE, BET_TYPES, extract_bets, fair_odds,
-    parse_bet_lines, parse_probabilities, prediction_errors,
+    parse_bet_lines, parse_probabilities, pass_eligibility, prediction_errors,
     render_local_prediction, validate_bets, validate_local_prediction,
     validate_marks, validate_probabilities,
 )
@@ -411,14 +411,30 @@ BETS_REGEN_SCHEMA = {
     "required": ["bets"],
 }
 
+BETS_REGEN_ALLOW_EMPTY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "bets": {
+            **PREDICTION_SCHEMA["properties"]["bets"],
+            "minItems": 0,
+        }
+    },
+    "required": ["bets"],
+}
+
 
 def bet_consistency_errors(bets: list[dict], final_marks: dict,
-                           fixture: dict) -> list[str]:
+                           fixture: dict,
+                           allow_empty: bool = False) -> list[str]:
     """Bets contradict the final marks when a leg names a horse outside
     the final four marks, or when no bet covers the final ◎ at all.
+    When `allow_empty` is True (DEV-012 personal pass gate), empty bets
+    are a valid pass and do not trigger consistency errors.
     枠連 legs are bracket numbers, so a bracket leg contradicts only
     when its bracket contains no marked horse, and it covers the ◎
     when the ◎'s own bracket is among the legs."""
+    if not bets and allow_empty:
+        return []
     errors: list[str] = []
     marked = {num for num, _name in final_marks.values()}
     honmei = (final_marks.get("◎") or (None, ""))[0]
@@ -460,33 +476,55 @@ def _final_marks_block(final_marks: dict, probs_by_number: dict) -> str:
 
 
 def _regen_prompt(persona: dict, final_marks: dict, probs_by_number: dict,
-                  errors: list[str], cap: int | None) -> str:
+                  errors: list[str], cap: int | None,
+                  allow_empty: bool = False) -> str:
     limit = (
         f"合計は {cap:,} 点以内" if cap is not None else "合計は必ず1,000円ちょうど"
     )
+    if not allow_empty:
+        return (
+            "討論の結果、あなたの最終票は次のとおり確定しましたが、初期予想の買い目が"
+            "最終票と矛盾しています。\n\n【最終票】\n"
+            + _final_marks_block(final_marks, probs_by_number)
+            + "\n\n【矛盾の内容】\n"
+            + "\n".join(f"- {e}" for e in errors)
+            + "\n\n買い目だけを出し直してください。最終票の4頭だけを使って組み立て"
+            "（枠連は枠番で構いません）、最終◎を含む買い目を必ず1つ以上入れてください。"
+            f"金額は100単位で、{limit}にしてください。次の形式のみで出力してください:\n"
+            "【買い目】\n単勝 7 500\n3連複 1-7-11 500"
+        )
     return (
         "討論の結果、あなたの最終票は次のとおり確定しましたが、初期予想の買い目が"
         "最終票と矛盾しています。\n\n【最終票】\n"
         + _final_marks_block(final_marks, probs_by_number)
         + "\n\n【矛盾の内容】\n"
         + "\n".join(f"- {e}" for e in errors)
-        + "\n\n買い目だけを出し直してください。最終票の4頭だけを使って組み立て"
-        "（枠連は枠番で構いません）、最終◎を含む買い目を必ず1つ以上入れてください。"
-        f"金額は100単位で、{limit}にしてください。次の形式のみで出力してください:\n"
+        + "\n\n買い目だけを出し直してください。"
+        "あなたの最終票の印4頭すべてで単勝EV（勝率(%)÷100×単勝オッズ）が1.0未満のため、"
+        "このレースは見送り（買い目なし）を選択できます。"
+        "買い目を出す場合は最終票の4頭だけを使って組み立ててください"
+        f"（枠連は枠番で構いません。最終◎を含め、金額は100単位で{limit}にしてください）。"
+        "見送る場合は【買い目】の見出しだけを書いて買い目行を書かないでください"
+        "（JSON出力の場合は bets を空配列にしてください）。"
+        "次の形式のみで出力してください:\n"
         "【買い目】\n単勝 7 500\n3連複 1-7-11 500"
     )
 
 
 def _regen_bets_cloud(prov, persona: dict, fixture: dict, final_marks: dict,
                       probs_by_number: dict, errors: list[str],
-                      cap: int | None) -> list[dict] | None:
+                      cap: int | None,
+                      allow_empty: bool = False) -> list[dict] | None:
     """Bets-only regeneration for a free-text persona: one
     error-feedback retry, then None (the caller falls back)."""
     system = (
         f"あなたは {persona['display']} です。競馬予想AIとして、確定した"
         "最終票に整合する買い目だけを、指定の形式で出し直します。"
     )
-    user = _regen_prompt(persona, final_marks, probs_by_number, errors, cap)
+    user = _regen_prompt(
+        persona, final_marks, probs_by_number, errors, cap,
+        allow_empty=allow_empty,
+    )
     for _attempt in range(2):
         try:
             text = prov.chat(system, user)
@@ -496,32 +534,56 @@ def _regen_bets_cloud(prov, persona: dict, fixture: dict, final_marks: dict,
             return None
         section = extract_bets(text, limit=100000)
         if not section:
-            errs = ["【買い目】のセクションがありません"]
-            bets: list[dict] = []
+            if allow_empty and BET_HEADING_RE.search(text or ""):
+                bets = []
+                errs = (
+                    validate_bets(bets, fixture, max_total=cap, allow_empty=True)
+                    + bet_consistency_errors(
+                        bets, final_marks, fixture, allow_empty=True
+                    )
+                )
+            else:
+                errs = ["【買い目】のセクションがありません"]
+                bets = []
         else:
             bets, perr = parse_bet_lines(section)
             errs = (
                 perr
-                + validate_bets(bets, fixture, max_total=cap)
-                + bet_consistency_errors(bets, final_marks, fixture)
+                + validate_bets(
+                    bets, fixture, max_total=cap, allow_empty=allow_empty
+                )
+                + bet_consistency_errors(
+                    bets, final_marks, fixture, allow_empty=allow_empty
+                )
             )
         if not errs:
             return bets
-        user += (
-            "\n\n【重要】前回の出力に次の問題がありました: "
-            + " / ".join(errs)
-            + "\nすべて直して買い目だけを出し直してください。"
-        )
+        if allow_empty:
+            user += (
+                "\n\n【重要】前回の出力に次の問題がありました: "
+                + " / ".join(errs)
+                + "\nすべて直して買い目だけを出し直してください"
+                "（見送りを選ぶ場合は【買い目】の見出しだけを書いて買い目行を書かないでください）。"
+            )
+        else:
+            user += (
+                "\n\n【重要】前回の出力に次の問題がありました: "
+                + " / ".join(errs)
+                + "\nすべて直して買い目だけを出し直してください。"
+            )
     return None
 
 
 def _regen_bets_structured(prov, fixture: dict, final_marks: dict,
                            probs_by_number: dict, errors: list[str],
-                           cap: int | None) -> list[dict] | None:
+                           cap: int | None,
+                           allow_empty: bool = False) -> list[dict] | None:
     """Bets-only regeneration for the structured (local) persona, via
     the same chat_json + error-feedback path as its predictions."""
-    user = _regen_prompt({}, final_marks, probs_by_number, errors, cap) \
-        + "\n買い目は指定されたJSON形式で出力してください。"
+    user = _regen_prompt(
+        {}, final_marks, probs_by_number, errors, cap,
+        allow_empty=allow_empty,
+    ) + "\n買い目は指定されたJSON形式で出力してください。"
     holder: dict = {}
 
     def validate(obj: object) -> list[str]:
@@ -541,15 +603,22 @@ def _regen_bets_structured(prov, fixture: dict, final_marks: dict,
             bets.append(
                 {"type": b.get("type"), "numbers": numbers, "amount": b.get("amount")}
             )
-        errs += validate_bets(bets, fixture, max_total=cap)
-        errs += bet_consistency_errors(bets, final_marks, fixture)
+        errs += validate_bets(
+            bets, fixture, max_total=cap, allow_empty=allow_empty
+        )
+        errs += bet_consistency_errors(
+            bets, final_marks, fixture, allow_empty=allow_empty
+        )
         if not errs:
             holder["bets"] = bets
         return errs
 
+    schema = (
+        BETS_REGEN_ALLOW_EMPTY_SCHEMA if allow_empty else BETS_REGEN_SCHEMA
+    )
     try:
         _structured_with_retry(
-            prov, LOCAL_SYSTEM, user, BETS_REGEN_SCHEMA, validate,
+            prov, LOCAL_SYSTEM, user, schema, validate,
             "bets regeneration",
         )
     except Exception as exc:  # noqa: BLE001 - regeneration is best-effort
@@ -560,49 +629,85 @@ def _regen_bets_structured(prov, fixture: dict, final_marks: dict,
 
 def _reconcile_bets(fixture: dict, active: list, predictions: dict,
                     final_marks: dict, points: dict | None,
-                    cache: dict, save) -> tuple[dict, dict]:
+                    cache: dict, save,
+                    final_probs: dict | None = None) -> tuple[dict, dict, dict]:
     """Check every active AI's bets against its final marks and repair
     the contradicting ones (regenerate, else deterministic rebuild).
-    Returns (final_bets, revisions): final_bets maps every active
-    username to its authoritative structured bets; revisions records,
-    per changed AI, the original bets, the reason, and the method —
-    the audit trail for the swap. Results are cached per AI so a
-    resumed run never re-bills a regeneration."""
+    Also evaluates each AI's personal pass gate (DEV-012): an eligible
+    AI (all four final marks' win EV < 1.0) may submit empty bets as a
+    valid pass, whereas an ineligible AI's empty bets remain an error
+    and go through regeneration / fallback.
+    Returns (final_bets, revisions, pass_gate): final_bets maps every
+    active username to its authoritative structured bets; revisions
+    records, per changed AI, the original bets, the reason, and the
+    method; pass_gate records per-AI pass_eligible, passed, and evs.
+    Results are cached per AI so a resumed run never re-bills a
+    regeneration."""
     cache.setdefault("final_bets", {})
     cache.setdefault("bet_revisions", {})
+    cache.setdefault("pass_gate", {})
     final_bets: dict[str, list[dict]] = {}
     revisions: dict[str, dict] = {}
+    pass_gate: dict[str, dict] = {}
     for persona, prov in active:
         username = persona["username"]
+        init_probs = {
+            num: win
+            for num, win, _t in parse_probabilities(predictions[username]).values()
+        }
+        ai_probs = (final_probs or {}).get(username) or init_probs
+        eligible, evs = pass_eligibility(
+            ai_probs, final_marks[username], fixture
+        )
         if username in cache["final_bets"]:
             final_bets[username] = cache["final_bets"][username]
             if username in cache["bet_revisions"]:
                 revisions[username] = cache["bet_revisions"][username]
+            pass_gate[username] = cache["pass_gate"].get(username) or {
+                "pass_eligible": eligible,
+                "passed": bool(eligible and not final_bets[username]),
+                "evs": evs,
+            }
             continue
         bets, perr = parse_bet_lines(
             extract_bets(predictions[username], limit=100000)
         )
         if perr:  # cannot happen: predictions were validated on entry
             raise RuntimeError(f"saved bets for {username} do not parse: {perr}")
-        errors = bet_consistency_errors(bets, final_marks[username], fixture)
+        cap = (points or {}).get(username, {}).get("cap")
+        if cap is None:
+            errors = [] if (bets or eligible) else ["買い目がありません"]
+        else:
+            errors = validate_bets(
+                bets, fixture, max_total=cap, allow_empty=eligible
+            )
+        errors += bet_consistency_errors(
+            bets, final_marks[username], fixture, allow_empty=eligible
+        )
         if not errors:
             final_bets[username] = bets
             cache["final_bets"][username] = bets
+            pass_gate[username] = {
+                "pass_eligible": eligible,
+                "passed": bool(eligible and not bets),
+                "evs": evs,
+            }
+            cache["pass_gate"][username] = pass_gate[username]
             save()
             continue
-        cap = (points or {}).get(username, {}).get("cap")
         probs = parse_probabilities(predictions[username])
         probs_by_number = {
             num: (win, top3) for _mk, (num, win, top3) in probs.items()
         }
         if persona.get("structured") and hasattr(prov, "chat_json"):
             new_bets = _regen_bets_structured(
-                prov, fixture, final_marks[username], probs_by_number, errors, cap
+                prov, fixture, final_marks[username], probs_by_number, errors,
+                cap, allow_empty=eligible,
             )
         else:
             new_bets = _regen_bets_cloud(
                 prov, persona, fixture, final_marks[username],
-                probs_by_number, errors, cap,
+                probs_by_number, errors, cap, allow_empty=eligible,
             )
         method = "regenerated"
         if new_bets is None:
@@ -624,8 +729,14 @@ def _reconcile_bets(fixture: dict, active: list, predictions: dict,
         final_bets[username] = new_bets
         cache["final_bets"][username] = new_bets
         cache["bet_revisions"][username] = revisions[username]
+        pass_gate[username] = {
+            "pass_eligible": eligible,
+            "passed": bool(eligible and not new_bets),
+            "evs": evs,
+        }
+        cache["pass_gate"][username] = pass_gate[username]
         save()
-    return final_bets, revisions
+    return final_bets, revisions, pass_gate
 
 
 def _generate_prediction_texts(fixture: dict, built, mc_provider=None,
@@ -806,8 +917,9 @@ def _generate_prediction_texts(fixture: dict, built, mc_provider=None,
         _save()
 
     # --- reconcile bets against the final marks ---
-    final_bets, bet_revisions = _reconcile_bets(
-        fixture, active, predictions, final_marks, points, cache, _save
+    final_bets, bet_revisions, pass_gate = _reconcile_bets(
+        fixture, active, predictions, final_marks, points, cache, _save,
+        final_probs=final_probs,
     )
 
     # --- aggregation over the FINAL ballots (initial scores break ties) ---
@@ -842,9 +954,15 @@ def _generate_prediction_texts(fixture: dict, built, mc_provider=None,
     )
 
     bets_digest = "\n".join(
-        f"{p['display']}: {format_bets(final_bets[p['username']]).replace(chr(10), ' / ')}"
+        f"{p['display']}: "
+        + (
+            format_bets(final_bets[p["username"]]).replace(chr(10), " / ")
+            if final_bets.get(p["username"])
+            else "見送り"
+        )
         for p, _ in active
         if final_bets.get(p["username"])
+        or (pass_gate.get(p["username"]) or {}).get("passed")
     )
     # --- the conclusion gate (Item 2): the aggregate probability
     # vector over the final ballots decides whether the conclusion
@@ -1055,6 +1173,9 @@ def _generate_prediction_texts(fixture: dict, built, mc_provider=None,
         # The conclusion gate record (Item 2): decision, anchor,
         # aggregate vs market numbers, and the full aggregate vector.
         "conclusion_gate": gate,
+        # Personal pass gate records per active AI (DEV-012):
+        # {username: {"pass_eligible": bool, "passed": bool, "evs": {...}}}.
+        "pass_gate": pass_gate,
     }
 
 
@@ -1230,14 +1351,21 @@ def run_review(
     failures: list[str] = []
 
     # Generate any missing reflection texts first (cached in the ledger).
+    pass_gate = state.get("pass_gate") or {}
     for persona, prov in participants:
         username = persona["username"]
         entry = ledger.setdefault(username, {})
         if entry.get("status") == "posted" or entry.get("text"):
             continue
+        system_prompt = REFLECTION_SYSTEM.format(display=persona["display"])
+        if (pass_gate.get(username) or {}).get("passed"):
+            system_prompt += (
+                "\nあなたはこのレースを見送りました。買い目の当たり外れではなく、"
+                "見送りの判断自体が結果から見て正しかったかを振り返ってください。"
+            )
         try:
             text = prov.chat(
-                REFLECTION_SYSTEM.format(display=persona["display"]),
+                system_prompt,
                 reflection_user_prompt(fixture, results, state, username),
             )
         except Exception as e:  # noqa: BLE001 - record and continue with others
