@@ -84,6 +84,22 @@ def _collect_bets(
     return parse_bet_lines(extract_bets(text, limit=100000))
 
 
+def _is_passed_ai(username: str, state: dict) -> bool:
+    """True when the state explicitly records this AI as having passed
+    (見送り, DEV-012) with empty bets."""
+    entry = (state.get("pass_gate") or {}).get(username)
+    if not isinstance(entry, dict) or not entry.get("passed"):
+        return False
+    final_bets_map = state.get("final_bets") or {}
+    if username in final_bets_map:
+        return len(final_bets_map[username]) == 0
+    text = ((state.get("texts") or {}).get("predictions") or {}).get(username)
+    if text:
+        bets, perr = parse_bet_lines(extract_bets(text, limit=100000))
+        return not perr and len(bets) == 0
+    return True
+
+
 def settle_race_points(fixture: dict, results: dict, state: dict,
                        ledger: "points_mod.PointsLedger") -> dict:
     """Settle every saved bet of this race against the real payouts.
@@ -106,15 +122,21 @@ def settle_race_points(fixture: dict, results: dict, state: dict,
     # way; this guard is what covers the later stages.
     excluded = {e.get("username") for e in (state.get("excluded") or [])}
     final_bets_map = state.get("final_bets") or {}
+    pass_gate_map = state.get("pass_gate") or {}
     if results.get("cancelled"):
         # 中止レース: 全買い目を全額返還として精算する。対象者の
         # 集め方は通常経路と同じ（final_bets 優先・無ければ予測
-        # テキストのパース）。結論口座は final_bet がある場合のみ
-        # （見送り時は従来どおり 0/0）。冪等性は ledger.settle の
-        # 既存仕組みに乗る。
+        # テキストのパース）。見送りAIは 0/0 で記録する。結論口座は
+        # final_bet がある場合のみ（見送り時は従来どおり 0/0）。
+        # 冪等性は ledger.settle の既存仕組みに乗る。
         for username, text in texts.items():
             if username in excluded:
                 continue  # excluded at some stage: no bets, no settlement
+            if _is_passed_ai(username, state):
+                records[username] = ledger.settle(
+                    race_id, race_name, username, 0, 0
+                )
+                continue
             bets, perr = _collect_bets(username, text, final_bets_map)
             if perr:
                 raise RuntimeError(f"saved bets for {username} do not parse: {perr}")
@@ -122,6 +144,13 @@ def settle_race_points(fixture: dict, results: dict, state: dict,
             records[username] = ledger.settle(
                 race_id, race_name, username, staked, staked,
             )
+        for username in pass_gate_map:
+            if username in excluded or username in records:
+                continue
+            if _is_passed_ai(username, state):
+                records[username] = ledger.settle(
+                    race_id, race_name, username, 0, 0
+                )
         final_bet_text = state.get("final_bet")
         if final_bet_text:
             bets, perr = parse_bet_lines(final_bet_text)
@@ -140,6 +169,13 @@ def settle_race_points(fixture: dict, results: dict, state: dict,
     for username, text in texts.items():
         if username in excluded:
             continue  # excluded at some stage: no bets, no settlement
+        if _is_passed_ai(username, state):
+            # 個人ゲート見送り (DEV-012): staked 0 / returned 0, distinct
+            # from excluded AIs (which are omitted from settlement).
+            records[username] = ledger.settle(
+                race_id, race_name, username, 0, 0
+            )
+            continue
         bets, perr = _collect_bets(username, text, final_bets_map)
         if perr:
             raise RuntimeError(f"saved bets for {username} do not parse: {perr}")
@@ -157,6 +193,13 @@ def settle_race_points(fixture: dict, results: dict, state: dict,
             race_id, race_name, username,
             sum(b["amount"] for b in bets), total_return,
         )
+    for username in pass_gate_map:
+        if username in excluded or username in records:
+            continue
+        if _is_passed_ai(username, state):
+            records[username] = ledger.settle(
+                race_id, race_name, username, 0, 0
+            )
     final_bet_text = state.get("final_bet")
     if final_bet_text:
         bets, perr = parse_bet_lines(final_bet_text)

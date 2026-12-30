@@ -108,12 +108,16 @@ def validate_marks(
 
 def validate_bets(bets: list[dict], fixture: dict,
                   max_total: int | None = None,
-                  expected_total: int | None = None) -> list[str]:
+                  expected_total: int | None = None,
+                  allow_empty: bool = False) -> list[str]:
     """bets: [{type, numbers: [int], amount: int}] — per-type shape, real
     runners, no duplicates inside a combo, and positive 100-point units.
     Total rule: exactly `expected_total` when given (the moderator's
     deterministic final bet), otherwise at most `max_total` (an AI's
     points cap), otherwise the legacy fixed total of exactly 1,000.
+    When `allow_empty` is True (personal pass gate, DEV-012), an empty
+    bet list (`bets == []`) is valid and bypasses total checks; when
+    False (default), empty bets remain an error.
     枠連 is the exception: its numbers are BRACKET numbers, and a
     same-bracket pair (ゾロ目) is valid when that bracket fields at least
     two horses (re-review 2026-11-04, finding 5)."""
@@ -123,7 +127,7 @@ def validate_bets(bets: list[dict], fixture: dict,
     for h in fixture["horses"]:
         brackets[h["bracket"]] = brackets.get(h["bracket"], 0) + 1
     if not bets:
-        return ["買い目がありません"]
+        return [] if allow_empty else ["買い目がありません"]
     total = 0
     for b in bets:
         kind = b.get("type")
@@ -199,15 +203,25 @@ def prediction_errors(text: str, fixture: dict,
     per-race cap; without it, the legacy fixed total of 1,000 yen
     applies."""
     marks = parse_marks(text)
+    probs = parse_probabilities(text)
     errors = validate_marks(marks, fixture)
-    errors += validate_probabilities(parse_probabilities(text), marks)
+    errors += validate_probabilities(probs, marks)
     section = extract_bets(text, limit=100000)
     if not section:
-        errors.append("【買い目】のセクションがありません")
-        return errors
-    bets, perr = parse_bet_lines(section)
+        if not BET_HEADING_RE.search(text or ""):
+            errors.append("【買い目】のセクションがありません")
+            return errors
+        bets, perr = [], []
+    else:
+        bets, perr = parse_bet_lines(section)
     errors += perr
-    errors += validate_bets(bets, fixture, max_total=max_total)
+    allow_empty = False
+    if not bets:
+        from orchestrator import pass_eligibility
+        allow_empty, _evs = pass_eligibility(probs, marks, fixture)
+    errors += validate_bets(
+        bets, fixture, max_total=max_total, allow_empty=allow_empty
+    )
     return errors
 
 
@@ -244,11 +258,19 @@ def validate_local_prediction(obj: object, fixture: dict,
         bets.append(
             {"type": b.get("type"), "numbers": numbers, "amount": b.get("amount")}
         )
+    mark_errors = validate_marks(marks, fixture)
+    prob_errors = validate_probabilities(probs, marks)
+    allow_empty = False
+    if not bets and not shape_errors and not mark_errors and not prob_errors:
+        from orchestrator import pass_eligibility
+        allow_empty, _evs = pass_eligibility(probs, marks, fixture)
     return (
         shape_errors
-        + validate_marks(marks, fixture)
-        + validate_probabilities(probs, marks)
-        + validate_bets(bets, fixture, max_total=max_total)
+        + mark_errors
+        + prob_errors
+        + validate_bets(
+            bets, fixture, max_total=max_total, allow_empty=allow_empty
+        )
     )
 
 
@@ -293,7 +315,7 @@ def extract_bets(text: str, limit: int = 220) -> str:
     error-feedback retry depends on them)."""
     text = text or ""
     first = ""
-    first_clean = ""
+    first_clean: str | None = None
     for m in BET_HEADING_RE.finditer(text):
         section = text[m.end():].strip()
         # Drop trailing meta lines the models sometimes append after the bets.
@@ -303,6 +325,6 @@ def extract_bets(text: str, limit: int = 220) -> str:
         bets, errors = parse_bet_lines(section)
         if bets and not errors:
             return section[:limit]
-        if not errors and not first_clean:
+        if not errors and first_clean is None and m.group(0).startswith("【"):
             first_clean = section
-    return (first_clean or first)[:limit]
+    return (first_clean if first_clean is not None else first)[:limit]

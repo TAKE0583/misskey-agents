@@ -40,6 +40,12 @@ def reflection_user_prompt(
     if bets:
         lines.append("")
         lines.append(f"【あなたの買い目】\n{bets}")
+    if ((state.get("pass_gate") or {}).get(username) or {}).get("passed"):
+        lines.append("")
+        lines.append(
+            "【見送り】あなたはこのレースを個人ゲートの条件（印4頭すべての単勝EVが1.0未満）"
+            "により見送りました。賭け金は0点です。"
+        )
     ev_rows = ev_summary(fixture, results, state).get(username) or []
     if ev_rows:
         lines.append("")
@@ -158,6 +164,16 @@ def build_review_text(fixture: dict, results: dict, state: dict | None) -> str:
     if gate.get("decision") == "pass":
         lines.append(
             f"結論口座は見送りでした（{gate.get('reason', '対市場の優位が不足')}）。"
+        )
+    pass_gate = (state or {}).get("pass_gate") or {}
+    passed_users = [
+        u for u, info in pass_gate.items()
+        if isinstance(info, dict) and info.get("passed")
+    ]
+    if passed_users:
+        names = "・".join(display_name(u) for u in passed_users)
+        lines.append(
+            f"{names} は個人ゲートにより見送りました（買い目なし）。"
         )
     ev = ev_summary(fixture, results, state)
     if ev:
