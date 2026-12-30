@@ -148,6 +148,10 @@ fx_all_low = _stamp_odds(
 )
 elig_ok, evs_ok = o.pass_eligibility(probs_4, marks_4, fx_all_low)
 check(
+    "pass_eligibility: defined in validation and re-exported by orchestrator",
+    validation.pass_eligibility is o.pass_eligibility,
+)
+check(
     "pass_eligibility: all 4 EVs < 1.0 -> eligible=True with exact EVs",
     elig_ok is True
     and evs_ok == {"◎": 0.75, "○": 0.8, "▲": 0.9, "△": 0.95},
@@ -300,6 +304,57 @@ check(
     and _pg_bad["ai_nopass"]["pass_eligible"] is False
     and _pg_bad["ai_nopass"]["passed"] is False,
     f"got calls={_stub_bad.calls}, fb={_fb_bad}, rev={_rev_bad}, pg={_pg_bad}",
+)
+
+# 3b2. Direct _reconcile_bets with points=None: 3000pt consistent bet accepted
+# without regen; ineligible empty bet still triggers regen
+pred_3000_bet = (
+    f"◎ 10 {_names[10]} 勝率30% 3着内60% — 本命。\n"
+    f"○ 4 {_names[4]} 勝率20% 3着内50% — 対抗。\n"
+    f"▲ 1 {_names[1]} 勝率15% 3着内40% — 単穴。\n"
+    f"△ 2 {_names[2]} 勝率10% 3着内30% — 連下。\n\n"
+    "【買い目】\n単勝 10 3000点"
+)
+_stub_nocap_ok = _EmptyRegenStub()
+_p_nocap_ok = {"username": "ai_3000", "display": "3000点AI"}
+_fb_nc, _rev_nc, _pg_nc = o._reconcile_bets(
+    fx_one_high,
+    [(_p_nocap_ok, _stub_nocap_ok)],
+    {"ai_3000": pred_3000_bet},
+    {"ai_3000": marks_4},
+    None,
+    {},
+    lambda: None,
+    final_probs={"ai_3000": probs_4},
+)
+check(
+    "reconcile: points=None accepts consistent 3000pt bet without regen",
+    _fb_nc["ai_3000"] == [{"type": "単勝", "numbers": [10], "amount": 3000}]
+    and _rev_nc == {}
+    and _stub_nocap_ok.calls == 0
+    and _pg_nc["ai_3000"]["passed"] is False,
+    f"got fb={_fb_nc}, rev={_rev_nc}, calls={_stub_nocap_ok.calls}",
+)
+
+_stub_nocap_empty = _EmptyRegenStub("【買い目】\n")
+_p_nocap_empty = {"username": "ai_empty_nocap", "display": "空不可AI"}
+_fb_nce, _rev_nce, _pg_nce = o._reconcile_bets(
+    fx_one_high,
+    [(_p_nocap_empty, _stub_nocap_empty)],
+    {"ai_empty_nocap": pred_empty_bets},
+    {"ai_empty_nocap": marks_4},
+    None,
+    {},
+    lambda: None,
+    final_probs={"ai_empty_nocap": probs_4},
+)
+check(
+    "reconcile: points=None still triggers regen for ineligible empty bets",
+    _stub_nocap_empty.calls == 2
+    and len(_fb_nce["ai_empty_nocap"]) >= 1
+    and _rev_nce["ai_empty_nocap"]["method"] == "deterministic-fallback"
+    and _pg_nce["ai_empty_nocap"]["passed"] is False,
+    f"got calls={_stub_nocap_empty.calls}, fb={_fb_nce}, rev={_rev_nce}",
 )
 
 
@@ -625,6 +680,7 @@ check(
     "必ず1つ以上" not in _rp_true
     and "見送り" in _rp_true
     and "1.0未満" in _rp_true
+    and "勝率(%)÷100×単勝オッズ" in _rp_true
     and "bets を空配列" in _rp_true,
 )
 
@@ -683,8 +739,10 @@ check(
     "prompts: SYSTEM_TEMPLATE and LOCAL_SYSTEM explain personal pass gate",
     "見送り" in structured.SYSTEM_TEMPLATE
     and "1.0未満" in structured.SYSTEM_TEMPLATE
+    and "勝率(%)÷100×単勝オッズ" in structured.SYSTEM_TEMPLATE
     and "見送り" in structured.LOCAL_SYSTEM
     and "1.0未満" in structured.LOCAL_SYSTEM
+    and "勝率(%)÷100×単勝オッズ" in structured.LOCAL_SYSTEM
     and "空配列" in structured.LOCAL_SYSTEM,
 )
 
@@ -718,6 +776,22 @@ check(
     "買い目がありません" in _err_inelig
     and "【買い目】のセクションがありません" in _err_nosec,
     f"got inelig={_err_inelig}, nosec={_err_nosec}",
+)
+pred_broken_bet_before_empty_heading = (
+    f"◎ 10 {_names[10]} 勝率30% 3着内60% — 本命。\n"
+    f"○ 4 {_names[4]} 勝率20% 3着内50% — 対抗。\n"
+    f"▲ 1 {_names[1]} 勝率15% 3着内40% — 単穴。\n"
+    f"△ 2 {_names[2]} 勝率10% 3着内30% — 連下。\n"
+    "買い目メモ：単勝 99 abc点\n\n"
+    "【買い目】\n"
+)
+_err_broken_guard = validation.prediction_errors(
+    pred_broken_bet_before_empty_heading, fx_all_low, max_total=3000
+)
+check(
+    "prediction_errors: broken bet-like line before empty 【買い目】 is rejected even when eligible",
+    bool(_err_broken_guard) and "買い目がありません" in _err_broken_guard,
+    f"got {_err_broken_guard}",
 )
 
 # validate_local_prediction: eligible empty bets passes; ineligible fails
@@ -785,12 +859,37 @@ _refl_bet = review_text.reflection_user_prompt(
     fx_all_low, synth_results, _refl_state, "claude"
 )
 check(
-    "reflection_user_prompt: passed AI gets 見送り note and no 買い目; bettor keeps 買い目",
+    "reflection_user_prompt: passed AI gets 見送り note with EVs and no 買い目; bettor keeps 買い目",
     "【見送り】" in _refl_pass
     and "0点" in _refl_pass
+    and "◎ 10番 EV 0.75" in _refl_pass
+    and "○ 4番 EV 0.80" in _refl_pass
+    and "▲ 1番 EV 0.90" in _refl_pass
+    and "△ 2番 EV 0.95" in _refl_pass
     and "【あなたの買い目】" not in _refl_pass
     and "【見送り】" not in _refl_bet
     and "【あなたの買い目】" in _refl_bet,
+    f"got:\n{_refl_pass}",
+)
+_refl_state_none_ev = copy.deepcopy(_refl_state)
+_refl_state_none_ev["pass_gate"]["chatgpt"]["evs"] = {
+    "◎": 0.75, "○": None, "▲": 0.9, "△": 0.95,
+}
+_refl_none_ev = review_text.reflection_user_prompt(
+    fx_all_low, synth_results, _refl_state_none_ev, "chatgpt"
+)
+_refl_state_no_evs = copy.deepcopy(_refl_state)
+_refl_state_no_evs["pass_gate"]["chatgpt"] = {"pass_eligible": True, "passed": True}
+_refl_no_evs = review_text.reflection_user_prompt(
+    fx_all_low, synth_results, _refl_state_no_evs, "chatgpt"
+)
+check(
+    "reflection_user_prompt: None EV renders EV 不明 and missing evs degrades gracefully",
+    "○ 4番 EV 不明" in _refl_none_ev
+    and "◎ 10番 EV 0.75" in _refl_none_ev
+    and "【見送り】" in _refl_no_evs
+    and "見送り判定時の単勝EV" not in _refl_no_evs,
+    f"got none_ev:\n{_refl_none_ev}\nno_evs:\n{_refl_no_evs}",
 )
 
 _rev_txt = review_text.build_review_text(fx_all_low, synth_results, _refl_state)

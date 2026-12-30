@@ -58,7 +58,7 @@ from market import (  # noqa: E402
 )
 from validation import (  # noqa: E402
     BET_HEADING_RE, BET_LINE_RE, BET_TYPES, extract_bets, fair_odds,
-    parse_bet_lines, parse_probabilities, prediction_errors,
+    parse_bet_lines, parse_probabilities, pass_eligibility, prediction_errors,
     render_local_prediction, validate_bets, validate_local_prediction,
     validate_marks, validate_probabilities,
 )
@@ -405,76 +405,6 @@ def _generate_debate_and_ballot(prov, persona: dict, fixture: dict, body: str,
 # race never aborts over a stale bet slip, and settlement always uses
 # the reconciled bets.
 
-PASS_EV_THRESHOLD = 1.0
-
-
-def _lookup_win_pct(probs: dict, mk: str, num: int) -> float | None:
-    if not probs:
-        return None
-    if num in probs:
-        val = probs[num]
-        return float(val) if isinstance(val, (int, float)) else None
-    if str(num) in probs:
-        val = probs[str(num)]
-        return float(val) if isinstance(val, (int, float)) else None
-    if mk in probs:
-        val = probs[mk]
-        if isinstance(val, (tuple, list)) and len(val) >= 2:
-            if isinstance(val[1], (int, float)):
-                return float(val[1])
-        elif isinstance(val, (int, float)):
-            return float(val)
-    return None
-
-
-def pass_eligibility(
-    probs: dict, marks: dict, fixture: dict
-) -> tuple[bool, dict[str, float | None]]:
-    """Personal pass gate (DEV-012): an AI may choose empty bets (見送り)
-    only when all four of its marked horses (◎○▲△) have win EV
-    (own win_pct / 100 * fixture market.odds) strictly below 1.0.
-
-    If any marked horse has missing/null odds or sentinel odds (>= 999),
-    or lacks a valid mark or probability, eligibility cannot be
-    confirmed and returns eligible=False."""
-    odds_by_num: dict[int, float | None] = {}
-    for h in fixture.get("horses") or []:
-        m = h.get("market") or {}
-        raw = m.get("odds")
-        if raw is None:
-            odds_by_num[h["number"]] = None
-        else:
-            try:
-                val = float(raw)
-            except (TypeError, ValueError):
-                odds_by_num[h["number"]] = None
-            else:
-                odds_by_num[h["number"]] = (
-                    val if 0.0 < val < MARKET_SENTINEL_ODDS else None
-                )
-
-    evs: dict[str, float | None] = {}
-    eligible = True
-    for mk in MARKS:
-        entry = (marks or {}).get(mk)
-        if not entry:
-            evs[mk] = None
-            eligible = False
-            continue
-        num = int(entry[0]) if isinstance(entry, (tuple, list)) else int(entry)
-        win_pct = _lookup_win_pct(probs, mk, num)
-        odds = odds_by_num.get(num)
-        if win_pct is None or win_pct <= 0 or odds is None:
-            evs[mk] = None
-            eligible = False
-            continue
-        ev_raw = (win_pct / 100.0) * odds
-        evs[mk] = round(ev_raw, 4)
-        if not (ev_raw < PASS_EV_THRESHOLD - 1e-12):
-            eligible = False
-    return eligible, evs
-
-
 BETS_REGEN_SCHEMA = {
     "type": "object",
     "properties": {"bets": PREDICTION_SCHEMA["properties"]["bets"]},
@@ -570,7 +500,7 @@ def _regen_prompt(persona: dict, final_marks: dict, probs_by_number: dict,
         + "\n\n【矛盾の内容】\n"
         + "\n".join(f"- {e}" for e in errors)
         + "\n\n買い目だけを出し直してください。"
-        "あなたの最終票の印4頭すべてで単勝EV（勝率×単勝オッズ）が1.0未満のため、"
+        "あなたの最終票の印4頭すべてで単勝EV（勝率(%)÷100×単勝オッズ）が1.0未満のため、"
         "このレースは見送り（買い目なし）を選択できます。"
         "買い目を出す場合は最終票の4頭だけを使って組み立ててください"
         f"（枠連は枠番で構いません。最終◎を含め、金額は100単位で{limit}にしてください）。"
@@ -745,11 +675,14 @@ def _reconcile_bets(fixture: dict, active: list, predictions: dict,
         if perr:  # cannot happen: predictions were validated on entry
             raise RuntimeError(f"saved bets for {username} do not parse: {perr}")
         cap = (points or {}).get(username, {}).get("cap")
-        errors = (
-            validate_bets(bets, fixture, max_total=cap, allow_empty=eligible)
-            + bet_consistency_errors(
-                bets, final_marks[username], fixture, allow_empty=eligible
+        if cap is None:
+            errors = [] if (bets or eligible) else ["買い目がありません"]
+        else:
+            errors = validate_bets(
+                bets, fixture, max_total=cap, allow_empty=eligible
             )
+        errors += bet_consistency_errors(
+            bets, final_marks[username], fixture, allow_empty=eligible
         )
         if not errors:
             final_bets[username] = bets

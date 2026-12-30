@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from common import MARKS, PROB_LINE_RE
+from market import MARKET_SENTINEL_ODDS
 from race_text import parse_marks
 
 
@@ -81,6 +82,79 @@ BET_TYPES: dict[str, tuple[int, bool]] = {
 BET_LINE_RE = re.compile(
     r"^(単勝|複勝|枠連|馬連|ワイド|馬単|3連複|3連単)\s+(\d+(?:-\d+)*)\s+(\d+)\s*(?:円|点)?$"
 )
+BET_LIKE_LINE_RE = re.compile(
+    r"(?:単勝|複勝|枠連|馬連|ワイド|馬単|3連複|3連単)\s+\S+\s+\S*(?:点|円)"
+)
+
+
+PASS_EV_THRESHOLD = 1.0
+
+
+def _lookup_win_pct(probs: dict, mk: str, num: int) -> float | None:
+    if not probs:
+        return None
+    if num in probs:
+        val = probs[num]
+        return float(val) if isinstance(val, (int, float)) else None
+    if str(num) in probs:
+        val = probs[str(num)]
+        return float(val) if isinstance(val, (int, float)) else None
+    if mk in probs:
+        val = probs[mk]
+        if isinstance(val, (tuple, list)) and len(val) >= 2:
+            if isinstance(val[1], (int, float)):
+                return float(val[1])
+        elif isinstance(val, (int, float)):
+            return float(val)
+    return None
+
+
+def pass_eligibility(
+    probs: dict, marks: dict, fixture: dict
+) -> tuple[bool, dict[str, float | None]]:
+    """Personal pass gate (DEV-012): an AI may choose empty bets (見送り)
+    only when all four of its marked horses (◎○▲△) have win EV
+    (own win_pct / 100 * fixture market.odds) strictly below 1.0.
+
+    If any marked horse has missing/null odds or sentinel odds (>= 999),
+    or lacks a valid mark or probability, eligibility cannot be
+    confirmed and returns eligible=False."""
+    odds_by_num: dict[int, float | None] = {}
+    for h in fixture.get("horses") or []:
+        m = h.get("market") or {}
+        raw = m.get("odds")
+        if raw is None:
+            odds_by_num[h["number"]] = None
+        else:
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                odds_by_num[h["number"]] = None
+            else:
+                odds_by_num[h["number"]] = (
+                    val if 0.0 < val < MARKET_SENTINEL_ODDS else None
+                )
+
+    evs: dict[str, float | None] = {}
+    eligible = True
+    for mk in MARKS:
+        entry = (marks or {}).get(mk)
+        if not entry:
+            evs[mk] = None
+            eligible = False
+            continue
+        num = int(entry[0]) if isinstance(entry, (tuple, list)) else int(entry)
+        win_pct = _lookup_win_pct(probs, mk, num)
+        odds = odds_by_num.get(num)
+        if win_pct is None or win_pct <= 0 or odds is None:
+            evs[mk] = None
+            eligible = False
+            continue
+        ev_raw = (win_pct / 100.0) * odds
+        evs[mk] = round(ev_raw, 4)
+        if not (ev_raw < PASS_EV_THRESHOLD - 1e-12):
+            eligible = False
+    return eligible, evs
 
 
 def validate_marks(
@@ -216,9 +290,12 @@ def prediction_errors(text: str, fixture: dict,
         bets, perr = parse_bet_lines(section)
     errors += perr
     allow_empty = False
-    if not bets:
-        from orchestrator import pass_eligibility
-        allow_empty, _evs = pass_eligibility(probs, marks, fixture)
+    if not bets and not perr:
+        has_bet_like = any(
+            BET_LIKE_LINE_RE.search(line) for line in (text or "").splitlines()
+        )
+        if not has_bet_like:
+            allow_empty, _evs = pass_eligibility(probs, marks, fixture)
     errors += validate_bets(
         bets, fixture, max_total=max_total, allow_empty=allow_empty
     )
@@ -262,7 +339,6 @@ def validate_local_prediction(obj: object, fixture: dict,
     prob_errors = validate_probabilities(probs, marks)
     allow_empty = False
     if not bets and not shape_errors and not mark_errors and not prob_errors:
-        from orchestrator import pass_eligibility
         allow_empty, _evs = pass_eligibility(probs, marks, fixture)
     return (
         shape_errors

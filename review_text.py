@@ -5,7 +5,7 @@ from __future__ import annotations
 import points as points_mod
 
 from ab_ledger import ab_standings_text
-from common import LOCAL_PERSONA, MC_USERNAME, PERSONAS
+from common import LOCAL_PERSONA, MARKS, MC_USERNAME, PERSONAS
 from hashtags import hashtag_line
 from settlement import ev_summary
 
@@ -40,12 +40,36 @@ def reflection_user_prompt(
     if bets:
         lines.append("")
         lines.append(f"【あなたの買い目】\n{bets}")
-    if ((state.get("pass_gate") or {}).get(username) or {}).get("passed"):
+    pass_info = (state.get("pass_gate") or {}).get(username) or {}
+    if pass_info.get("passed"):
         lines.append("")
         lines.append(
             "【見送り】あなたはこのレースを個人ゲートの条件（印4頭すべての単勝EVが1.0未満）"
             "により見送りました。賭け金は0点です。"
         )
+        evs = pass_info.get("evs")
+        if isinstance(evs, dict) and evs:
+            user_marks = marks_map.get(username) or {}
+            ev_parts: list[str] = []
+            for mk in MARKS:
+                if mk not in evs:
+                    continue
+                entry = user_marks.get(mk)
+                if isinstance(entry, (tuple, list)) and entry:
+                    num_str = f"{entry[0]}番 "
+                elif isinstance(entry, int) and not isinstance(entry, bool):
+                    num_str = f"{entry}番 "
+                else:
+                    num_str = ""
+                val = evs.get(mk)
+                ev_str = (
+                    f"EV {val:.2f}"
+                    if isinstance(val, (int, float)) and not isinstance(val, bool)
+                    else "EV 不明"
+                )
+                ev_parts.append(f"{mk} {num_str}{ev_str}")
+            if ev_parts:
+                lines.append("  見送り判定時の単勝EV: " + " / ".join(ev_parts))
     ev_rows = ev_summary(fixture, results, state).get(username) or []
     if ev_rows:
         lines.append("")
